@@ -1,8 +1,7 @@
 
 import asyncio
-import random
 import os
-import aiosqlite
+import random
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -14,9 +13,18 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 
+from supabase import create_client
+from aiohttp import web
+
+
 TOKEN = os.getenv("BOT_TOKEN")
-DB = "santa.db"
-MAX_PLAYERS = 13
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+
+if not TOKEN or not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("Не заданы переменные окружения!")
+
+db = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -24,6 +32,10 @@ dp = Dispatcher(storage=MemoryStorage())
 
 class CreateGame(StatesGroup):
     title = State()
+
+
+class SetWish(StatesGroup):
+    wish = State()
 
 
 def menu():
@@ -39,26 +51,8 @@ def menu():
     ])
 
 
-async def init_db():
-    async with aiosqlite.connect(DB) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS games (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner INTEGER,
-                title TEXT,
-                status TEXT DEFAULT 'open'
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS players (
-                game_id INTEGER,
-                user_id INTEGER,
-                name TEXT,
-                wish TEXT DEFAULT '',
-                PRIMARY KEY (game_id, user_id)
-            )
-        """)
-        await db.commit()
+async def db_call(function):
+    return await asyncio.to_thread(function)
 
 
 @dp.message(CommandStart())
@@ -74,52 +68,42 @@ async def start(message: Message, state: FSMContext):
             await message.answer("Некорректная ссылка.")
             return
 
-        async with aiosqlite.connect(DB) as db:
-            cursor = await db.execute(
-                "SELECT title, status FROM games WHERE id=?",
-                (game_id,)
-            )
-            game = await cursor.fetchone()
+        result = await db_call(
+            lambda: db.table("games")
+            .select("*")
+            .eq("id", game_id)
+            .execute()
+        )
 
-            if not game:
-                await message.answer("Игра не найдена.")
-                return
+        if not result.data:
+            await message.answer("Игра не найдена.")
+            return
 
-            if game[1] != "open":
-                await message.answer("Регистрация уже закрыта.")
-                return
+        game = result.data[0]
 
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM players WHERE game_id=?",
-                (game_id,)
-            )
-            count = (await cursor.fetchone())[0]
+        if game["status"] != "open":
+            await message.answer("Регистрация уже закрыта.")
+            return
 
-            if count >= MAX_PLAYERS:
-                await message.answer("В этой игре уже 13 участников.")
-                return
+        await db_call(
+            lambda: db.table("players").upsert(
+                {
+                    "game_id": game_id,
+                    "user_id": message.from_user.id,
+                    "name": message.from_user.full_name
+                },
+                on_conflict="game_id,user_id",
+                ignore_duplicates=True
+            ).execute()
+        )
 
-            await db.execute("""
-                INSERT OR IGNORE INTO players
-                (game_id, user_id, name)
-                VALUES (?, ?, ?)
-            """, (game_id, message.from_user.id,
-                  message.from_user.full_name))
-            await db.commit()
-
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM players WHERE game_id=?",
-                (game_id,)
-            )
-            count = (await cursor.fetchone())[0]
+        await state.set_state(SetWish.wish)
+        await state.update_data(wish_game_id=game_id)
 
         await message.answer(
-            f"🎅 Ты участвуешь в игре «{game[0]}»!\n"
-            f"Участников: {count}/{MAX_PLAYERS}\n\n"
-            "Напиши свои пожелания к подарку одним сообщением."
+            f"🎅 Ты участвуешь в игре «{game['title']}»!\n\n"
+            "💌 Напиши свои пожелания к подарку одним сообщением."
         )
-        await state.set_state(CreateGame.title)
-        await state.update_data(wish_game_id=game_id)
         return
 
     await message.answer(
@@ -134,7 +118,6 @@ async def start(message: Message, state: FSMContext):
 async def create_game(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(CreateGame.title)
-    await state.update_data(creating=True)
 
     await callback.message.answer(
         "🎄 Как назовём твою игру?\n"
@@ -145,38 +128,22 @@ async def create_game(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(CreateGame.title)
 async def game_title(message: Message, state: FSMContext):
-    data = await state.get_data()
-
-    if data.get("wish_game_id"):
-        game_id = data["wish_game_id"]
-        wish = message.text or ""
-
-        async with aiosqlite.connect(DB) as db:
-            await db.execute(
-                "UPDATE players SET wish=? WHERE game_id=? AND user_id=?",
-                (wish[:1000], game_id, message.from_user.id)
-            )
-            await db.commit()
-
-        await state.clear()
-        await message.answer(
-            "🎁 Пожелания сохранены! Жди начала жеребьёвки."
-        )
-        return
-
     title = (message.text or "").strip()
 
     if not title or len(title) > 60:
-        await message.answer("Название должно быть от 1 до 60 символов.")
+        await message.answer(
+            "Название должно быть от 1 до 60 символов."
+        )
         return
 
-    async with aiosqlite.connect(DB) as db:
-        cursor = await db.execute(
-            "INSERT INTO games (owner, title) VALUES (?, ?)",
-            (message.from_user.id, title)
-        )
-        game_id = cursor.lastrowid
-        await db.commit()
+    result = await db_call(
+        lambda: db.table("games").insert({
+            "owner": message.from_user.id,
+            "title": title
+        }).execute()
+    )
+
+    game_id = result.data[0]["id"]
 
     await state.clear()
 
@@ -185,111 +152,173 @@ async def game_title(message: Message, state: FSMContext):
 
     await message.answer(
         f"🎉 Игра «{title}» создана!\n\n"
-        f"👥 Максимум участников: {MAX_PLAYERS}\n"
+        "👥 Количество участников не ограничено.\n\n"
         f"🔗 Ссылка для друзей:\n{link}\n\n"
-        "Отправь ссылку участникам. "
-        "Когда все зарегистрируются, проведи жеребьёвку.",
+        "Отправь ссылку друзьям!",
         reply_markup=menu()
+    )
+
+
+@dp.message(SetWish.wish)
+async def save_wish(message: Message, state: FSMContext):
+    data = await state.get_data()
+    game_id = data["wish_game_id"]
+
+    wish = (message.text or "").strip()[:1000]
+
+    await db_call(
+        lambda: db.table("players")
+        .update({"wish": wish})
+        .eq("game_id", game_id)
+        .eq("user_id", message.from_user.id)
+        .execute()
+    )
+
+    await state.clear()
+
+    await message.answer(
+        "🎁 Пожелания сохранены!\n"
+        "Теперь жди начала жеребьёвки."
     )
 
 
 @dp.callback_query(F.data == "mygames")
 async def my_games(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
-        cursor = await db.execute(
-            "SELECT id, title, status FROM games WHERE owner=?",
-            (callback.from_user.id,)
+    result = await db_call(
+        lambda: db.table("games")
+        .select("*")
+        .eq("owner", callback.from_user.id)
+        .order("id", desc=True)
+        .execute()
+    )
+
+    if not result.data:
+        await callback.message.answer(
+            "У тебя пока нет созданных игр."
         )
-        games = await cursor.fetchall()
+        await callback.answer()
+        return
 
-    if not games:
-        await callback.message.answer("У тебя пока нет созданных игр.")
-    else:
-        for game_id, title, status in games:
-            async with aiosqlite.connect(DB) as db:
-                cursor = await db.execute(
-                    "SELECT COUNT(*) FROM players WHERE game_id=?",
-                    (game_id,)
-                )
-                count = (await cursor.fetchone())[0]
+    for game in result.data:
+        game_id = game["id"]
 
-            buttons = []
-            if status == "open":
-                buttons.append([InlineKeyboardButton(
+        players_result = await db_call(
+            lambda: db.table("players")
+            .select("user_id")
+            .eq("game_id", game_id)
+            .execute()
+        )
+
+        count = len(players_result.data)
+
+        buttons = []
+
+        if game["status"] == "open":
+            buttons.append([
+                InlineKeyboardButton(
                     text="🎲 Провести жеребьёвку",
                     callback_data=f"draw:{game_id}"
-                )])
+                )
+            ])
 
-            await callback.message.answer(
-                f"🎄 {title}\n"
-                f"👥 Участников: {count}/{MAX_PLAYERS}\n"
-                f"Статус: {'Открыта' if status == 'open' else 'Завершена'}",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+        await callback.message.answer(
+            f"🎄 {game['title']}\n"
+            f"👥 Участников: {count}\n"
+            f"Статус: {'Открыта' if game['status'] == 'open' else 'Завершена'}",
+            reply_markup=(
+                InlineKeyboardMarkup(inline_keyboard=buttons)
                 if buttons else None
             )
+        )
 
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("draw:"))
 async def draw(callback: CallbackQuery):
-    game_id = int(callback.data.split(":")[1])
+    try:
+        game_id = int(callback.data.split(":")[1])
+    except ValueError:
+        await callback.answer("Некорректная игра.", show_alert=True)
+        return
 
-    async with aiosqlite.connect(DB) as db:
-        cursor = await db.execute(
-            "SELECT owner, title, status FROM games WHERE id=?",
-            (game_id,)
+    result = await db_call(
+        lambda: db.table("games")
+        .select("*")
+        .eq("id", game_id)
+        .execute()
+    )
+
+    if not result.data:
+        await callback.answer("Игра не найдена.", show_alert=True)
+        return
+
+    game = result.data[0]
+
+    if game["owner"] != callback.from_user.id:
+        await callback.answer("Это не твоя игра!", show_alert=True)
+        return
+
+    if game["status"] != "open":
+        await callback.answer(
+            "Жеребьёвка уже проведена.",
+            show_alert=True
         )
-        game = await cursor.fetchone()
+        return
 
-        if not game or game[0] != callback.from_user.id:
-            await callback.answer("Это не твоя игра!", show_alert=True)
-            return
+    result = await db_call(
+        lambda: db.table("players")
+        .select("*")
+        .eq("game_id", game_id)
+        .execute()
+    )
 
-        if game[2] != "open":
-            await callback.answer("Жеребьёвка уже проведена.", show_alert=True)
-            return
+    players = result.data
 
-        cursor = await db.execute(
-            "SELECT user_id, name, wish FROM players WHERE game_id=?",
-            (game_id,)
+    if len(players) < 2:
+        await callback.answer(
+            "Нужно хотя бы 2 участника.",
+            show_alert=True
         )
-        players = await cursor.fetchall()
+        return
 
-        if len(players) < 2:
-            await callback.answer(
-                "Нужно хотя бы 2 участника.", show_alert=True
-            )
-            return
+    shuffled = players[:]
+    random.shuffle(shuffled)
 
-        shuffled = players[:]
-        random.shuffle(shuffled)
+    # Случайная циклическая перестановка:
+    # никто не получает самого себя.
+    assignments = shuffled[1:] + shuffled[:1]
 
-        attempts = 0
-        while any(
-            players[i][0] == shuffled[i][0] for i in range(len(players))
-        ):
-            random.shuffle(shuffled)
-            attempts += 1
-            if attempts > 10000:
-                await callback.answer("Ошибка жеребьёвки.", show_alert=True)
-                return
-
-        await db.execute(
-            "UPDATE games SET status='finished' WHERE id=?",
-            (game_id,)
+    # Сохраняем результаты жеребьёвки.
+    for giver, receiver in zip(shuffled, assignments):
+        await db_call(
+            lambda giver=giver, receiver=receiver:
+            db.table("players")
+            .update({
+                "receiver_user_id": receiver["user_id"]
+            })
+            .eq("game_id", game_id)
+            .eq("user_id", giver["user_id"])
+            .execute()
         )
-        await db.commit()
+
+    await db_call(
+        lambda: db.table("games")
+        .update({"status": "finished"})
+        .eq("id", game_id)
+        .execute()
+    )
 
     sent = 0
 
-    for giver, receiver in zip(players, shuffled):
-        wish = receiver[2] or "Пожелания не указаны."
+    for giver, receiver in zip(shuffled, assignments):
+        wish = receiver.get("wish") or "Пожелания не указаны."
+
         try:
             await bot.send_message(
-                giver[0],
-                f"🎅 Жеребьёвка игры «{game[1]}» завершена!\n\n"
-                f"🎁 Ты даришь подарок: {receiver[1]}\n\n"
+                giver["user_id"],
+                f"🎅 Жеребьёвка игры «{game['title']}» завершена!\n\n"
+                f"🎁 Ты даришь подарок: {receiver['name']}\n\n"
                 f"💌 Пожелания получателя:\n{wish}\n\n"
                 "Тссс... никому не рассказывай!"
             )
@@ -298,27 +327,45 @@ async def draw(callback: CallbackQuery):
             pass
 
     await callback.message.answer(
-        f"🎉 Жеребьёвка завершена!\n"
-        f"Уведомления отправлены: {sent}/{len(players)}.\n\n"
-        "Если кто-то не получил сообщение, попроси его "
-        "открыть бота через /start."
+        "🎉 Жеребьёвка завершена!\n"
+        f"Уведомления отправлены: {sent}/{len(players)}."
     )
+
     await callback.answer()
 
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Действие отменено.", reply_markup=menu())
+    await message.answer(
+        "Действие отменено.",
+        reply_markup=menu()
+    )
+
+
+async def health(request):
+    return web.Response(text="Secret Santa bot is running!")
 
 
 async def main():
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN!")
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
 
-    await init_db()
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
     print("Secret Santa запущен!")
-    await dp.start_polling(bot)
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
